@@ -15,7 +15,7 @@ anyhow = "1"
 crossbeam-channel = "0.5"
 eframe = { version = "0.38.1", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "links", "wayland", "wgpu", "x11"] }
 jpeg-encoder = { version = "0.7.1", features = ["simd"] }
-libloading = "0.8"
+libloading = "0.9"
 memmap2 = "0.9"
 zune-jpeg = "0.5.19"
 
