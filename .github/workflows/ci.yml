@@ -51,7 +51,7 @@ jobs:
             libxcursor-dev
 
       - name: Install minimum supported Rust
-        uses: dtolnay/rust-toolchain@1.95.0
+        uses: dtolnay/rust-toolchain@1.120.0
 
       - name: Check
         run: cargo check --locked --all-targets
