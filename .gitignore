@@ -1,0 +1,17 @@
+# Build output
+/target/
+/dist/
+
+# Downloaded runtime and setup cache
+/runtime/
+/.cache/
+
+# Editor / OS noise
+.idea/
+.vscode/
+*.swp
+*~
+.DS_Store
+Thumbs.db
+Desktop.ini
+*.log
