@@ -793,10 +793,16 @@ impl ImageCache {
         }
     }
 
-    /// Atomically installs sparse job protection and classifies which required
-    /// and guard tiles are currently missing. Presence checks and protection
-    /// happen under one sparse-state lock, so a concurrent publisher cannot
-    /// evict a tile between "already cached" and "protected".
+    /// Atomically classifies which required and guard tiles are currently
+    /// missing and installs sparse job protection for the required tiles.
+    /// Presence checks and protection happen under one sparse-state lock, so a
+    /// concurrent publisher cannot evict a tile between "already cached" and
+    /// "protected".
+    ///
+    /// Only required (visible) tiles are protected against eviction. Guard
+    /// neighbors are classified as missing so they can be accumulated during
+    /// the same source scan, but they are published only after the visible
+    /// target completes and are never reserved in the cache budget beforehand.
     pub fn prepare_sparse_job(
         &self,
         job_id: u64,
@@ -832,8 +838,10 @@ impl ImageCache {
                 continue;
             }
             let id = self.pyramid.entry_id(key);
-            let newly_protected = state.protected.insert(id);
-            if newly_protected && needs_final(&state, id) && !plan.required_missing.contains(&key) {
+            if !state.protected.contains(&id)
+                && needs_final(&state, id)
+                && !plan.required_missing.contains(&key)
+            {
                 plan.guard_missing.push(key);
             }
         }
@@ -2719,6 +2727,62 @@ mod tests {
         assert_eq!(
             cache.load_tile(k0).unwrap().unwrap(),
             vec![30u8; tile_bytes]
+        );
+    }
+
+    #[test]
+    fn guard_tiles_are_classified_but_not_protected_in_the_cache_budget() {
+        let pyramid = Pyramid::new(1024, 1024, 93).unwrap();
+        let k0 = TileKey::new(0, 0, 0);
+        let k1 = TileKey::new(0, 1, 0);
+        let k3 = TileKey::new(0, 3, 0);
+        let (w, h) = pyramid.tile_dims(k0);
+        let t = w as usize * h as usize * 3;
+        let cache = ImageCache::new_sparse_with_bytes(&pyramid, (t * 2) as u64);
+
+        // k1 starts as a provisional preview owned by an older job.
+        let _ = cache.prepare_sparse_job(1, &[k1], &[]);
+        assert_eq!(
+            cache
+                .publish_preview_batch(
+                    vec![OwnedBatchItem {
+                        key: k1,
+                        payload: Arc::new(vec![1u8; t]),
+                        codec: TileCodec::Raw,
+                    }],
+                    Some(1)
+                )
+                .unwrap(),
+            vec![PublishOutcome::Published]
+        );
+
+        // A new visible target protects only k0. k1 is a provisional guard
+        // neighbor: it is listed as needing final data, but must not be
+        // protected or reserved in the cache budget.
+        let plan = cache.prepare_sparse_job(2, &[k0], &[k1]);
+        assert_eq!(plan.required_missing, vec![k0]);
+        assert_eq!(plan.guard_missing, vec![k1]);
+        // Fill the other slot with an unprotected newer tile.
+        assert_eq!(
+            cache
+                .publish_owned(k3, Arc::new(vec![3u8; t]), TileCodec::Raw, None)
+                .unwrap(),
+            PublishOutcome::Published
+        );
+        // Publishing the visible tile must be able to evict the unprotected
+        // guard preview (the older LRU entry) instead of failing or evicting
+        // based on neighbor protection.
+        assert_eq!(
+            cache
+                .publish_owned(k0, Arc::new(vec![0u8; t]), TileCodec::Raw, Some(2))
+                .unwrap(),
+            PublishOutcome::Published
+        );
+        assert!(cache.has_final(k0));
+        assert!(cache.has_final(k3));
+        assert!(
+            !cache.has(k1),
+            "unprotected guard preview should be evicted first"
         );
     }
 

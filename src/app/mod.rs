@@ -720,9 +720,11 @@ impl Session {
         // 3. Prioritize the current viewport. The full build immediately
         //    reorders queued encoder work toward missing visible/fallback tiles
         //    and their folded ancestors. The sparse path immediately starts (or
-        //    keeps) a source pass for the visible tiles plus a nearby guard
-        //    band, so the area on screen begins loading at once and small pans
-        //    do not restart the decode.
+        //    keeps) a source pass for the visible tiles; same-row guard
+        //    neighbors ride along in the scan but are published only after all
+        //    visible tiles are complete, so the area on screen gets the cache
+        //    budget and decode priority first while small pans still benefit
+        //    from the neighbor fill afterward.
         if self.prioritize_deadline.is_some_and(|d| now >= d) {
             self.prioritize_deadline = None;
             if sparse {

@@ -1,7 +1,9 @@
 # Contributing
 
 Issues and pull requests are welcome. GigaViewer intentionally supports only
-JPEG and JPEG XL still images; TIFF and other formats are out of scope.
+JPEG and JPEG XL still images in the current release; TIFF and
+chunked/directory-based image sets are out of scope for now and are listed as
+future work in the README.
 
 ## Development checks
 

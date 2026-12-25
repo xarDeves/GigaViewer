@@ -31,8 +31,11 @@ restarting. Disk caching is opt-in and retained after closing by default.
   tiles, their ancestors and folded intermediates jump ahead of background
   encoding as soon as the view changes.
 - **On-demand sparse path for truly huge images.** When the view settles, the
-  missing visible display-level LOD tiles and same-row guard tiles beside the
-  viewport are loaded into a bounded LRU sparse RAM cache (default 256 MB). For
+  missing visible display-level LOD tiles are loaded into a bounded LRU sparse
+  RAM cache (default 256 MB) first; same-row guard neighbors beside the
+  viewport are accumulated from the same source scan but are published to the
+  cache and folded only after every visible tile is complete (best-effort, with
+  no protected cache budget). For
   **JPEG XL deep zooms**, the viewer memory-maps the file, parses the TOC and
   decodes **only the frame groups intersecting the requested region** with the
   vendored pure-Rust `jxl-oxide` decoder (no full-width row scan, no decoding
@@ -69,9 +72,12 @@ restarting. Disk caching is opt-in and retained after closing by default.
   coordinator joins any winding-down decoder before starting the replacement.
   It never builds a full-resolution tile pyramid or dense per-tile index; in
   addition to the sparse tile budget the session holds the small fixed overview
-  (at most 1024 px on a side), accumulator buffers for the visible and same-row
-  guard tiles, folded coarse fallback tiles, and the parsed JPEG XL frame
-  globals. Region and LF-preview decoding use transient working buffers
+  (at most 1024 px on a side), transient accumulator buffers for visible tiles
+  and their same-row guard neighbors (completed guard pixels wait in a small
+  bounded queue until visible tiles finish), folded coarse fallback tiles and
+  the parsed JPEG XL frame globals. On JPEG XL region-decoded views only
+  visible tiles are decoded; neighbor tiles are never prefetched outside the
+  viewport. Region and LF-preview decoding use transient working buffers
   proportional to the requested region. This path always ignores the disk cache
   toggle, and image dimensions are limited by the decoder and addressable tile
   math rather than full-image cache size. Streaming passes that still need rows
@@ -143,7 +149,7 @@ Defaults:
 
 | Setting | Default | Notes |
 | --- | --- | --- |
-| Loading path | Whole image | **Whole image**: one-pass decode of the full source into a complete tile pyramid (fastest browsing). **On-demand sparse**: per-view JPEG XL region decoding (only intersecting groups), LF/DC preview + refinement for coarse JPEG XL, restart-marker band decoding for DRI JPEGs, and retargetable bounded streaming for fallback views, into the visible display-level LOD tiles, same-row guard tiles and overview, with folded coarse fallbacks and a bounded sparse RAM cache; no full-image cache or dense index and disk options are ignored |
+| Loading path | Whole image | **Whole image**: one-pass decode of the full source into a complete tile pyramid (fastest browsing). **On-demand sparse**: per-view JPEG XL region decoding (only intersecting groups), LF/DC preview + refinement for coarse JPEG XL, restart-marker band decoding for DRI JPEGs, and retargetable bounded streaming for fallback views. Visible display-level LOD tiles are protected, published and folded first; same-row guard neighbors are accumulated from the same scan and published best-effort only after every visible tile is complete. Includes the overview, folded coarse fallbacks and a bounded sparse RAM cache; no full-image cache or dense index, disk options ignored |
 | Sparse cache budget (on-demand path) | 256 MB | Bounded LRU RAM tile cache for the sparse path (64-65536 MB); overview, active display-level accumulators and folded fallback tiles are separate working memory |
 | Use disk cache | Off | RAM-only cache for the whole-image path; held in memory for the image session and freed on close, with no cache files written |
 | Retain disk cache after closing | On | Applies when disk caching is enabled: image caches persist for reuse; off makes each image's disk cache session-only and deletes it on close |
@@ -255,16 +261,21 @@ Default cache root: `%LOCALAPPDATA%\gigaviewer\cache` on Windows,
 - **On-demand sparse path (JPEG / large JPEG XL):** the source is decoded
   through bounded 4 MiB input windows and each pixel run is reduced directly
   into the display-level LOD accumulators for the visible viewport rows plus
-  same-row guard tiles beside the viewport and into the live overview. For
-  JPEG and streaming LOD accumulation, levels 1–4 unweighted sums use `u16`,
-  levels 5–12 use `u32`, and coarser levels use `u64`, with exact final box
-  averaging; level 0 copies RGB rows directly into tile buffers. Completed
-  visible tiles are moved into the bounded LRU sparse RAM cache without an
-  extra payload copy (indexed heap eviction, no dense slot array, no disk) and
-  are folded into coarser fallback tiles where sibling groups are complete.
-  Progress counts only visible tiles, and is reported before best-effort
-  ancestor folding runs. A streaming pass pauses once the visible tiles are
-  complete, keeps the decoder alive briefly (2 s linger), and **retargets the
+  same-row guard neighbors beside the viewport, and into the live overview.
+  Visible tiles come first: only they are protected in the cache budget,
+  published as they finish, and folded first. Completed guard neighbors are
+  held in a small bounded pending queue until every visible tile is done, then
+  published and folded best-effort (a cache budget that is already full of
+  visible tiles simply drops them). For JPEG and streaming LOD accumulation,
+  levels 1–4 unweighted sums use `u16`, levels 5–12 use `u32`, and coarser
+  levels use `u64`, with exact final box averaging; level 0 copies RGB rows
+  directly into tile buffers. Completed visible tiles are moved into the
+  bounded LRU sparse RAM cache without an extra payload copy (indexed heap
+  eviction, no dense slot array, no disk) and are folded into coarser fallback
+  tiles where sibling groups are complete. Progress counts only visible tiles,
+  and is reported before best-effort ancestor folding runs. A streaming pass
+  pauses once the visible tiles are complete, keeps the decoder alive briefly
+  (2 s linger), and **retargets the
   same scan** to additional lower tile rows when a downward pan or nearby view
   requests them; tiles whose source rows were already delivered cannot be added
   this way, so such jumps fall back to a fresh job. A view change cancels an
@@ -398,7 +409,10 @@ Default cache root: `%LOCALAPPDATA%\gigaviewer\cache` on Windows,
 - The UI uses egui's bundled fonts (Latin, Greek, Cyrillic and emoji
   coverage); filenames in other scripts may show missing glyphs even though
   those files still open and decode normally.
-- TIFF and chunked/directory-based image sets are out of scope.
+## Future work
+
+- TIFF and chunked/directory-based image sets are out of scope for the current
+  release and are the main candidates for future format and input support.
 
 ## Development
 

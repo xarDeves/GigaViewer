@@ -3,7 +3,9 @@
 //! Instead of a dense pyramid cache or full-resolution tile assembly, the
 //! source is streamed in bounded chunks and reduced directly into the
 //! display-level LOD tiles the viewport (plus a nearby guard band) needs and
-//! the live overview. Completed tiles are also folded into coarser fallback
+//! the live overview. Visible tiles are protected and published first; guard
+//! neighbors are held back and published best-effort only after all visible
+//! tiles complete. Completed tiles are also folded into coarser fallback
 //! tiles. Only a bounded LRU sparse RAM cache is retained; there is no
 //! full-image cache and no dense per-tile index.
 
@@ -1690,6 +1692,11 @@ struct ExtremeAccumulator {
     channels: u8,
     stream: Arc<StreamControl>,
     saved: AtomicU32,
+    /// Neighbor (guard) tiles that completed before the visible target. They
+    /// are held out of the cache until every required visible tile is done,
+    /// then published best-effort so neighbors never compete with the
+    /// viewport for cache budget or decode priority.
+    pending_neighbors: Mutex<Vec<(TileKey, Vec<u8>)>>,
     /// Folds completed requested tiles into coarser fallback tiles so zooming
     /// out (or a cached-ancestor draw while zooming in) has real detail ready.
     folder: Mutex<PyramidFolder>,
@@ -1733,6 +1740,7 @@ impl ExtremeAccumulator {
             channels,
             stream,
             saved: AtomicU32::new(0),
+            pending_neighbors: Mutex::new(Vec::new()),
             folder,
         }
     }
@@ -1769,6 +1777,7 @@ impl ExtremeAccumulator {
             channels,
             stream,
             saved: AtomicU32::new(0),
+            pending_neighbors: Mutex::new(Vec::new()),
             folder,
         }
     }
@@ -1794,6 +1803,7 @@ impl ExtremeAccumulator {
             channels: 3,
             stream,
             saved: AtomicU32::new(0),
+            pending_neighbors: Mutex::new(Vec::new()),
             folder,
         }
     }
@@ -1895,9 +1905,12 @@ impl ExtremeAccumulator {
         self.inner.refined_tiles.lock().unwrap().extend(keys);
     }
 
-    fn note_published(&self, keys: &[TileKey]) {
+    /// Records published visible tiles and returns true once every required
+    /// visible tile of the current target is complete. Guard/neighbor tiles
+    /// deliberately do not go through this function.
+    fn note_published(&self, keys: &[TileKey]) -> bool {
         if keys.is_empty() {
-            return;
+            return false;
         }
         self.saved.fetch_add(keys.len() as u32, Ordering::AcqRel);
         let persistent = self.stream.persistent;
@@ -1918,33 +1931,28 @@ impl ExtremeAccumulator {
             if status.job_id == self.job_id {
                 status.done = done_required.min(target.required_total);
             }
-            if persistent && required_complete && !target.target_complete {
+            if required_complete && !target.target_complete {
                 target.target_complete = true;
                 self.stream.target_complete.store(true, Ordering::Release);
-                // Pause the visible job while the decoder stays alive for a
-                // possible pan that extends the scan to lower tile rows.
-                if status.job_id == self.job_id {
-                    status.active = false;
-                }
-                let mut active = self.inner.active_spec.lock().unwrap();
-                if active
-                    .as_ref()
-                    .is_some_and(|spec| spec.job_id == self.job_id)
-                {
-                    *active = None;
+                if persistent {
+                    // Pause the visible job while the decoder stays alive for
+                    // a possible pan that extends the scan to lower rows.
+                    if status.job_id == self.job_id {
+                        status.active = false;
+                    }
+                    let mut active = self.inner.active_spec.lock().unwrap();
+                    if active
+                        .as_ref()
+                        .is_some_and(|spec| spec.job_id == self.job_id)
+                    {
+                        *active = None;
+                    }
                 }
             }
         }
         drop(target);
         (self.inner.notify)();
-        if persistent {
-            // The decoder pauses at its next safe point; it must not see the
-            // one-way job stop flag so the scan can be retargeted and resumed.
-            return;
-        }
-        if required_complete {
-            self.control.request_stop();
-        }
+        required_complete
     }
 
     /// Pauses a sequential decoder once the current target is complete and
@@ -1993,6 +2001,32 @@ impl ExtremeAccumulator {
         if self.control.should_stop() || self.control.error().is_some() {
             return;
         }
+        let (required, target_complete) = {
+            let mut target = self.stream.target.write().unwrap();
+            let required = target.required.contains(&key);
+            let complete = target.target_complete;
+            if !required {
+                // A completed neighbor no longer belongs to the accumulation
+                // map; it is either held back until the visible target is done
+                // or published immediately in the post-visible phase.
+                target.wanted.remove(&(key.tx, key.ty));
+            }
+            (required, complete)
+        };
+        if !required {
+            if target_complete {
+                self.publish_neighbor(key, rgb);
+            } else {
+                self.pending_neighbors.lock().unwrap().push((key, rgb));
+                // Close the race with the last visible tile completing while
+                // this neighbor was being queued.
+                if self.stream.target_complete.load(Ordering::Acquire) {
+                    self.flush_pending_neighbors();
+                }
+            }
+            return;
+        }
+
         let rgb = Arc::new(rgb);
         match self.inner.cache.publish_owned(
             key,
@@ -2024,9 +2058,62 @@ impl ExtremeAccumulator {
         }
         // Report visible completion before doing best-effort ancestor folding
         // so the UI can load and draw the tile immediately.
-        self.note_published(&[key]);
+        let visible_complete = self.note_published(&[key]);
         if self.control.error().is_none() {
             self.fold_tiles(&[(key, rgb)]);
+        }
+        // Neighbors are strictly later: only after every visible tile of the
+        // target has been published and folded.
+        if visible_complete {
+            self.flush_pending_neighbors();
+        }
+    }
+
+    /// Publishes a completed neighbor tile best-effort. Neighbor tiles never
+    /// consume protected cache budget and a cache rejection is non-fatal.
+    fn publish_neighbor(&self, key: TileKey, rgb: Vec<u8>) {
+        if self.control.canceled() || self.control.error().is_some() {
+            return;
+        }
+        let rgb = Arc::new(rgb);
+        match self.inner.cache.publish_owned(
+            key,
+            Arc::clone(&rgb),
+            TileCodec::Raw,
+            Some(self.job_id),
+        ) {
+            Ok(PublishOutcome::Published | PublishOutcome::AlreadyPresent) => {
+                if self.take_preview_refinement(key) {
+                    self.note_refined([key]);
+                }
+            }
+            Ok(PublishOutcome::Refined) => {
+                self.take_preview_refinement(key);
+                self.note_refined([key]);
+            }
+            Ok(PublishOutcome::Rejected | PublishOutcome::StaleJob) => return,
+            Err(_) => return,
+        }
+        (self.inner.notify)();
+        if self.control.error().is_none() && !self.control.canceled() {
+            self.fold_tiles(&[(key, rgb)]);
+        }
+    }
+
+    /// Publishes neighbor tiles that completed while the visible target was
+    /// still in progress. Safe to call concurrently with the decoder threads.
+    fn flush_pending_neighbors(&self) {
+        loop {
+            let pending = {
+                let mut queue = self.pending_neighbors.lock().unwrap();
+                std::mem::take(&mut *queue)
+            };
+            if pending.is_empty() {
+                return;
+            }
+            for (key, rgb) in pending {
+                self.publish_neighbor(key, rgb);
+            }
         }
     }
 
@@ -2236,12 +2323,13 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
-    fn make_acc(
+    fn make_acc_with_target(
         pyramid: &Pyramid,
         cache: &Arc<ImageCache>,
         kind: SourceKind,
         level: u32,
-        keys: &[TileKey],
+        required: &[TileKey],
+        wanted: &[TileKey],
     ) -> (Arc<ExtremeAccumulator>, Arc<JobControl>) {
         let overview = Arc::new(Mutex::new(Overview::new(pyramid.width, pyramid.height)));
         let overview_row_step = {
@@ -2269,17 +2357,97 @@ mod tests {
             notify: Box::new(|| {}),
         });
         inner.overview.lock().unwrap().begin_stream_job(1);
-        cache.set_sparse_protected(1, keys.iter().copied());
+        cache.set_sparse_protected(1, required.iter().copied());
         let control = JobControl::standalone(1);
-        let keys: HashSet<TileKey> = keys.iter().copied().collect();
+        let required_set: HashSet<TileKey> = required.iter().copied().collect();
+        let wanted_set: HashSet<TileKey> = wanted.iter().copied().collect();
         let spec = JobSpec {
             job_id: 1,
             display_level: level,
-            required: keys.clone(),
-            wanted: keys,
+            required: required_set,
+            wanted: wanted_set,
         };
         let acc = ExtremeAccumulator::new(inner, control.clone(), spec);
         (Arc::new(acc), control)
+    }
+
+    fn make_acc(
+        pyramid: &Pyramid,
+        cache: &Arc<ImageCache>,
+        kind: SourceKind,
+        level: u32,
+        keys: &[TileKey],
+    ) -> (Arc<ExtremeAccumulator>, Arc<JobControl>) {
+        make_acc_with_target(pyramid, cache, kind, level, keys, keys)
+    }
+
+    #[test]
+    fn neighbors_are_published_only_after_all_visible_tiles_complete() {
+        // 768x256 -> three level-0 tiles in one row: left guard, visible
+        // center, right guard.
+        let pyramid = Pyramid::new(768, 256, 93).unwrap();
+        let cache = ImageCache::new_sparse(&pyramid, 64);
+        let left = TileKey::new(0, 0, 0);
+        let visible = TileKey::new(0, 1, 0);
+        let right = TileKey::new(0, 2, 0);
+        let (acc, _control) = make_acc_with_target(
+            &pyramid,
+            &cache,
+            SourceKind::Jpeg,
+            0,
+            &[visible],
+            &[left, visible, right],
+        );
+        let mut cursor = ThreadCursor::default();
+        let left_row = vec![11u8; 256 * 3];
+        for y in 0..256 {
+            acc.write_run(&mut cursor, 0, y, 256, &left_row);
+        }
+        // The left neighbor finished first, but must be held back: nothing is
+        // cached and no visible progress is reported yet.
+        assert!(!cache.has(left));
+        assert_eq!(acc.pending_neighbors.lock().unwrap().len(), 1);
+        assert_eq!(acc.required_saved(), 0);
+
+        let visible_row = vec![22u8; 256 * 3];
+        for y in 0..255 {
+            acc.write_run(&mut cursor, 256, y, 256, &visible_row);
+        }
+        // Still incomplete visible target -> neighbor stays out of the cache.
+        assert!(!cache.has(left));
+        assert!(!cache.has(visible));
+
+        // The last visible row completes the visible tile; the held neighbor
+        // is published only after it.
+        acc.write_run(&mut cursor, 256, 255, 256, &visible_row);
+        assert!(cache.has_final(visible));
+        assert!(cache.has(left));
+        assert!(acc.pending_neighbors.lock().unwrap().is_empty());
+        assert_eq!(acc.required_saved(), 1);
+        assert!(
+            cache
+                .load_tile(left)
+                .unwrap()
+                .unwrap()
+                .iter()
+                .all(|&b| b == 11)
+        );
+        assert!(
+            cache
+                .load_tile(visible)
+                .unwrap()
+                .unwrap()
+                .iter()
+                .all(|&b| b == 22)
+        );
+
+        // A neighbor that only finishes after the visible target is published
+        // immediately in the post-visible phase.
+        let right_row = vec![33u8; 256 * 3];
+        for y in 0..256 {
+            acc.write_run(&mut cursor, 512, y, 256, &right_row);
+        }
+        assert!(cache.has_final(right));
     }
 
     #[test]
@@ -3389,6 +3557,70 @@ mod tests {
             assert!(started.elapsed() < Duration::from_secs(20), "timed out");
             thread::sleep(Duration::from_millis(2));
         }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn streaming_job_publishes_visible_tiles_then_guard_neighbors() {
+        let (w, h) = (1024u16, 256u16);
+        let img: Vec<u8> = (0..w as usize * h as usize)
+            .flat_map(|i| {
+                [
+                    (i % 251) as u8,
+                    ((i * 3) % 253) as u8,
+                    ((i * 7) % 255) as u8,
+                ]
+            })
+            .collect();
+        let mut bytes = Vec::new();
+        let enc = jpeg_encoder::Encoder::new(&mut bytes, 82);
+        enc.encode(&img, w, h, jpeg_encoder::ColorType::Rgb)
+            .unwrap();
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "gigaviewer-extreme-visible-first-{}-{nonce}.jpg",
+            std::process::id()
+        ));
+        std::fs::write(&path, &bytes).unwrap();
+        let info = decode::inspect(&path).unwrap();
+        let pyramid = Pyramid::new(info.width, info.height, 93).unwrap();
+        let cache = ImageCache::new_sparse(&pyramid, 64);
+        let builder = ExtremeBuilder::new(
+            path.clone(),
+            info.kind,
+            pyramid.clone(),
+            cache.clone(),
+            Box::new(|| {}),
+        )
+        .unwrap();
+        let visible = TileKey::new(0, 2, 0);
+        let guard = TileKey::new(0, 1, 0);
+        let started = Instant::now();
+        assert_eq!(builder.request([visible], [guard], 1, 0), Some(1));
+        loop {
+            let status = builder.status();
+            assert!(status.error.is_none(), "job error: {:?}", status.error);
+            if !status.active {
+                assert_eq!(status.done, 1);
+                assert_eq!(status.wanted, 1);
+                assert!(cache.has_final(visible));
+                break;
+            }
+            assert!(started.elapsed() < Duration::from_secs(10), "timed out");
+            thread::sleep(Duration::from_millis(2));
+        }
+        // Neighbors are flushed after the visible completion event.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !cache.has_final(guard) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(
+            cache.has_final(guard),
+            "guard neighbor was not filled later"
+        );
         let _ = std::fs::remove_file(&path);
     }
 
