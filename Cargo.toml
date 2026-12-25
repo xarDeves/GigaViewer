@@ -1,0 +1,41 @@
+[package]
+name = "gigaviewer"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+description = "Lightweight progressive viewer for gigapixel JPEG and JPEG XL images"
+license = "MIT OR Apache-2.0"
+readme = "README.md"
+repository = "https://github.com/xarDeves/GigaViewer"
+publish = false
+keywords = ["image-viewer", "jpeg-xl", "jpeg", "gigapixel", "egui"]
+categories = ["graphics", "gui"]
+
+[dependencies]
+anyhow = "1"
+crossbeam-channel = "0.5"
+eframe = { version = "0.38.1", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "links", "wayland", "wgpu", "x11"] }
+jpeg-encoder = { version = "0.7.1", features = ["simd"] }
+jxl-oxide = { path = "vendor/jxl-oxide", default-features = false, features = ["rayon"] }
+libloading = "0.8"
+memmap2 = "0.9"
+num_cpus = "1"
+rayon = "1"
+zune-jpeg = "0.5.19"
+
+[patch.crates-io]
+jxl-coding = { path = "vendor/jxl-coding" }
+jxl-frame = { path = "vendor/jxl-frame" }
+jxl-render = { path = "vendor/jxl-render" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3

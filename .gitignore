@@ -1,0 +1,27 @@
+# Build output
+/target/
+/dist/
+
+# Downloaded runtime and setup cache
+/runtime/
+/.cache/
+
+# Local test images / fixtures (never commit photographs)
+*.jxl
+*.jpegxl
+*.jpg
+*.jpeg
+/fixtures/
+
+# Vendored crates use the repository root lockfile
+/vendor/*/Cargo.lock
+
+# Editor / OS noise
+.idea/
+.vscode/
+*.swp
+*~
+.DS_Store
+Thumbs.db
+Desktop.ini
+*.log
