@@ -11,3 +11,16 @@ updates:
     schedule:
       interval: monthly
     open-pull-requests-limit: 5
+    ignore:
+      # Both Rust toolchain action refs are pinned deliberately: the lint/test
+      # jobs use stable, while the MSRV job must stay on Rust 1.95.0. Dependabot
+      # otherwise tries to bump the 1.95.0 pin to a current toolchain release.
+      - dependency-name: "dtolnay/rust-toolchain"
+      # actions/checkout stays on the v4 action major and msys2 on v2 until
+      # their next major versions are evaluated manually.
+      - dependency-name: "actions/checkout"
+        update-types:
+          - "version-update:semver-major"
+      - dependency-name: "msys2/setup-msys2"
+        update-types:
+          - "version-update:semver-major"
