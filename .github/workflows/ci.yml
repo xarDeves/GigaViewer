@@ -44,7 +44,7 @@ jobs:
 
       - name: Release build and CLI smoke test
         run: |
-          bash -n scripts/run-linux.sh
+          for script in scripts/*.sh; do bash -n "$script"; done
           cargo build --locked --release
           ./target/release/gigaviewer --version
           ./target/release/gigaviewer --help > /dev/null

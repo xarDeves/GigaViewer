@@ -220,6 +220,18 @@ build libjxl from its v0.13.x source and point `GIGAVIEWER_LIBJXL` at it. Then:
 
 If libjxl is outside the loader path, set `GIGAVIEWER_LIBJXL=/path/to/libjxl.so.0.13`.
 
+Optional file association for JPEG XL (`.jxl` and `.jpegxl`):
+
+```sh
+./scripts/associate-linux.sh
+```
+
+This installs a per-user `gigaviewer.desktop` entry and makes GigaViewer the
+default handler for `image/jxl` with `xdg-mime` (or `gio`). It uses
+`gigaviewer` from `PATH` if present, otherwise `target/release/gigaviewer`; set
+`GIGAVIEWER_BIN=/path/to/gigaviewer` to override. `--remove` removes the entry
+and default again.
+
 ## CLI
 
 ```text
